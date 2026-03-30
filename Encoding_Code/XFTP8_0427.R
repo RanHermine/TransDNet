@@ -1,0 +1,431 @@
+########### 改动基于ParallelOut_DiffNet_0419.R ###########
+# 解决Δ数据异常问题：纠偏后的Δ，相比ΔA稠密度大增
+# 在两处设置了seed(...)
+
+KAh_varies_parallel <- function(X_Targ_AllOrac, Y_Targ_AllOrac, Tdelta, K, A.size, Dtrace_TargOnly.gns, p, nx.vec, ny.vec, tuning, correlation, 
+                                CDeltaA, CMNO, rho, wgt.mtd.idx, nlambda_DeltaA, seed1, seed2){
+  original_dir1 <- getwd()      # 创建文件夹
+  folder_name <- paste0("KAh = ",A.size)
+  if (!dir.exists(folder_name)) {dir.create(folder_name)}  
+  setwd(folder_name)
+  
+  ############### AuxiData_Gen ###############
+  Data_KAh <- KAhVaries_DG_0410(K=K, A.size=A.size, nx.Auxi=nx.vec[-1], ny.Auxi=ny.vec[-1], p=p)  
+  # 前面是Target_第1个，中间是Oracle，第2至(A.size+1)个，后面是NonOracle，第(A.size+2)至length(nx.vec)个
+  if(A.size == K){
+    X.list <- X_Targ_AllOrac    # 是Targ+K*Oracle数据，是个list
+    Y.list <- Y_Targ_AllOrac
+  }else{                                # 包含Targ+A.size*Oracle       # nx.vec[-1]是Auxi_vec
+    # 取出1个Targ和A.size个Oracle集，        # 取出K-A.size个NonOracle集
+    X.list <- c(X_Targ_AllOrac[c(1:(A.size+1))],Data_KAh$X.list)   
+    Y.list <- c(Y_Targ_AllOrac[c(1:(A.size+1))],Data_KAh$Y.list)
+    if(length(X.list)!=(K+1)){stop(length(X.list))}
+  }
+  ######### 将Target和Auxi一同放入Dtrace中获得K+1个Δ 
+  # 产生Target和Auxi一共1+K个Δ矩阵，加权后作为DeltaA参与step2中的lasso
+  Otc_Dtrace_Multi <- process_Dpmdtl_parallel(X.list, Y.list, nx.vec, ny.vec)
+  Delta_Dtrace.list <- Otc_Dtrace_Multi$Delta.list  
+  save_matrices_to_excel(Delta_Dtrace.list,'Parallel_Delta_Dtrace.list.xlsx',T)
+  SigmaX.list <- Otc_Dtrace_Multi$SigmaX.list   #   # # SigmaX.list和SigmaY.list的获取
+  SigmaY.list <- Otc_Dtrace_Multi$SigmaY.list
+  
+  # 现在是根据Dtrace_Δk的稀疏度来排序,只用修改Sparsity_Diff，其他程序无需修改
+  # rank——> Δk-Δ0的稀疏度    
+  # Δ0-Δk 先相减，再求sparsity
+  # MatDifference.list <- lapply(Delta_Dtrace.list[-1], function(x) Delta_Dtrace.list[[1]]-x)
+  # Sparsity_Diff <- sapply(MatDifference.list, Matrix::nnzero)
+  
+  
+  # 将Δk和Δ0都化为0/1矩阵后相减，根据bias的稀疏度来rank                        # 逻辑矩阵转数值矩阵（TRUE=1, FALSE=0）
+  # 先将Δk/Δ0化为0/1矩阵，然后相减，求sparsity
+  MatBinary.list <- lapply(Delta_Dtrace.list, function(x) {(abs(x) > 1e-3) * 1L })   # 将非零元素强制转化为1
+  MatBinary.list <- lapply(MatBinary.list[-1], function(x) MatBinary.list[[1]]-x)
+  Sparsity_Diff <- sapply(MatBinary.list, Matrix::nnzero)
+  # 这里的MatBinary.list是OnlyAuxi
+  file_name <- paste0('KAh = ', A.size,  "_Sparsity_Seed.txt")
+  con <- file(file_name, "w")
+  writeLines(paste("Sparsity_Diff 的排序是：", paste(order(Sparsity_Diff), collapse = ", ")), con)
+  writeLines(paste("Sparsity_Diff:", paste(Sparsity_Diff, collapse = "  ")), con)
+  writeLines(paste("Seed1:",seed1,'  ',"Seed2:",seed2), con)
+  close(con)
+  
+  ########################OracDet两折验证*3次,取平均 ########################
+  # OracleDetect三折验证：1/2のTarg数据和前j-1(j∈[2,K+1])个Auxi集二者的Σ加权代入Dtrace获得ΔA
+  # 将TargΣX_test、TargΣY_test和ΔA分别代入到修正后的Dtrace中，获取ret
+  if(T){
+    original_dir <- getwd()
+    folder_name <- paste0("KAh=",A.size, "_Oracle_Detect")
+    if (!dir.exists(folder_name)) {dir.create(folder_name)}  # 创建文件夹
+    setwd(folder_name)
+    
+    num_cores <- detectCores()
+    cl <- makeCluster(num_cores)
+    clusterEvalQ(cl, {
+      library(openxlsx)
+      source('/home/chenran/Encoding_Code/Funcs_0227.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Dtrace_Functions_revised.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Validation_DiffNet_TL.R')
+    })
+    registerDoParallel(cl)        # 只看部分Oracle和NonOracle
+    CV_Auxi_lossvec <- foreach(j = 1:K, .combine=c)%dopar%{
+      set.seed(seed2)
+      AuxiCV_Matloss_0419(X.list=X.list, Y.list=Y.list, nx.vec=nx.vec, ny.vec=ny.vec, K =K, deltaTarg =Delta_Dtrace.list[[1]], 
+                          Sparsity_Diff=Sparsity_Diff, CDeltaA=CDeltaA, CMNO=CMNO, rho=rho, j=j, correlation=correlation, 
+                          tuning = tuning, lam2 = NULL, lambda = NULL, nlambda = 10,lambda.min.ratio = NULL,shrink=NULL,prec=0.001)
+    }
+    stopCluster(cl)
+    setwd(original_dir)
+    loss_values <- vector('list', K)
+    for(i in 1:K){
+      # loss_values[[i]] <- CV_Auxi_lossvec[[i]]$loss_values_Mean
+      loss_values[[i]] <- CV_Auxi_lossvec[[i]]
+    }
+    OracDet_7ValLoss_df <- data.frame(do.call(rbind, loss_values))
+    colnames(OracDet_7ValLoss_df) <-  c('Index',"max", "l1", "l1_row", "spectral", "Frob", "Nuclear", 'ValMean')
+    
+    
+    # 将7ValLoss放在主文件夹里，对应return()使用
+    setwd(original_dir1)   # 使后面产生的ROC/PR位于主文件夹里
+    # write_xlsx(OracDet_7ValLoss_df, paste("KAh=", A.size, "_OracDet_7ValLoss.xlsx"))
+    # cat('p = ',p,' nx.Targ = ', nx.vec[1], ' K = ',K, ' A.size = ',A.size, 'tuning = ',tuning, '\n')
+  }
+  
+  
+  
+  
+  ################# C0Clarify_Cluster_OracleDetetct  #############
+  # 找出三折交叉验证中最小值的索引，注意这是采用了前j个辅助集，且辅助集的序号还在Sparsity_Diff中
+  ValMean <- OracDet_7ValLoss_df$ValMean
+  min_idx <- which.min(ValMean)
+  A.orac.idx <- order(Sparsity_Diff)[1:min_idx]  # order只返回索引
+  
+  if(is.null(A.orac.idx) | length(A.orac.idx) == 0){
+    A.orac.idx <- c(1)
+  }else{
+    cat('第', paste(A.orac.idx),'个辅助样本可迁移！','\n') 
+    A.orac.idx <- as.integer(c(1, 1+A.orac.idx))    # 此处将A.orac.idx加上了Targ集合
+  }
+  
+  # 主文件夹里
+  setwd(original_dir1)
+  max_loss <- which.max(ValMean)
+  loss_mean <- mean(ValMean[order(ValMean)[1:(K-1)]])    # 偏小的4个值的平均
+  if(abs(max_loss)/abs(loss_mean) > 1e3){
+    vars <- ls()
+    save(list = vars, file = paste0("KAh=", A.size, "_vars.RData"))
+  }
+  write_xlsx(OracDet_7ValLoss_df, paste("KAh=", A.size,'_A.orac.idx = ', paste(A.orac.idx[-1]-1, collapse = ""), "_OracDet_7ValLoss.xlsx"))
+  file_name <- paste0('KAh = ', A.size, '_OracDet = ', paste(A.orac.idx[-1]-1, collapse = ''), ".txt")
+  con <- file(file_name, "w")
+  writeLines(paste("可迁移的辅助集是：", paste(A.orac.idx[-1]-1, collapse = ", ")), con)
+  writeLines(paste("Sparsity_Diff 的排序是：", paste(order(Sparsity_Diff), collapse = ", ")), con)
+  writeLines(paste("Sparsity_Diff:", paste(Sparsity_Diff, collapse = "  ")), con)
+  writeLines(paste("Seed1:",seed1,'  ',"Seed2:",seed2), con)
+  close(con)
+  # return()
+  
+  
+  
+  setwd(original_dir)
+  
+  
+  
+  
+  
+  
+  ########### Idx_Differs ΔTLNearDeltaA_Est: All_Data & OracDetect_Data & TrueOrac_Data #############
+  ##### !!!分OracIdx=NULL or Not 两种情况#######
+  
+  if(T){
+    AllIdx <- c(1:(K+1));  TrueOrac_idx <- c(1:(A.size+1))
+    index_list <- list(AllIdx, AllIdx, A.orac.idx, TrueOrac_idx, TrueOrac_idx)
+    label_list <- c( "AllPooled_Dtrace", "AllData_NearA", "OracDet_NearA", "OracNearA", "OracPooled_Dtrace")
+    
+    original_dir <- getwd()
+    folder_name <- paste0("Valid_Period")
+    if (!dir.exists(folder_name)) {dir.create(folder_name)}  # 创建文件夹
+    setwd(folder_name)
+    
+    cl <- length(index_list) 
+    cl <- makeCluster(cl)
+    clusterEvalQ(cl, {
+      library(openxlsx)
+      source('/home/chenran/Encoding_Code/Funcs_0227.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Dtrace_Functions_revised.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Validation_DiffNet_TL.R')
+    })
+    registerDoParallel(cl)  
+    AllwithOrac <- foreach(j = 1:length(index_list), .combine =c)%dopar%{
+      if(j==1){
+        X_AllPooled <- do.call(rbind, X.list); Y_AllPooled <- do.call(rbind, Y.list)
+        Otc_AllPooled <- Dpmdtl(X1= X_AllPooled, X0=Y_AllPooled, lambda=NULL, nlambda=10,lambda.min.ratio=NULL,
+                                rho=rho,shrink=NULL,prec=0.001, correlation=correlation, tuning= tuning) 
+        save_matrices_to_excel(Otc_AllPooled$Dpmdtl,paste0(label_list[j],'.xlsx'),T)
+        return(list(list(lambda_AllPooled = Otc_AllPooled$lambda, DeltaRet_AllPooled = Otc_AllPooled$Dpmdtl)))
+      }else if(j == 5){
+        X_OracPooled <- do.call(rbind, X.list[c(1:(A.size+1))]);  Y_OracPooled <- do.call(rbind, Y.list[c(1:(A.size+1))])
+        Otc_OracPooled <- Dpmdtl(X1=X_OracPooled, X0=Y_OracPooled, lambda=NULL, nlambda=10,lambda.min.ratio=NULL,
+                                 rho=rho,shrink=NULL,prec=0.001, correlation=correlation, tuning= tuning) 
+        save_matrices_to_excel(Otc_OracPooled$Dpmdtl,paste(label_list[j],'.xlsx'))
+        return(list(list(lambda_OracPooled = Otc_OracPooled$lambda, DeltaRet_OracPooled = Otc_OracPooled$Dpmdtl)))
+      } 
+      else{
+        wgt_otc <- Sig_Weight(SigmaX.list=SigmaX.list[index_list[[j]]], SigmaY.list=SigmaY.list[index_list[[j]]], nx.vec=nx.vec[index_list[[j]]], 
+                              ny.vec=ny.vec[index_list[[j]]], wgt.mtd.idx=wgt.mtd.idx)
+        SigmaX.A.wgt <- wgt_otc$SigmaX.A.wgt            # 没有和TargetΣ进行最后一步的数量加权
+        SigmaY.A.wgt <- wgt_otc$SigmaY.A.wgt
+        nsum <- nx.vec[index_list[[j]]]+ny.vec[index_list[[j]]]
+        Otc_SigmaWgt <- Dpmdtl.revised(SigmaX=SigmaX.A.wgt, SigmaY=SigmaY.A.wgt, nsum = nsum, lambda=NULL,nlambda=10,
+                                       lambda.min.ratio=0.04, rho=rho, shrink=1.5, prec=0.01, tuning=tuning, Cmax=CDeltaA) 
+        DeltaA_Ret <- Otc_SigmaWgt$Dpmdtl
+        lambdaA_Ret <- Otc_SigmaWgt$lambda
+        
+        if(T){
+          log_file <- file(paste0('Valid_Period_logfile_', j, ".txt"), open = "a")
+          writeLines('Delta_SigWgt已结束，DeltaA_Ret已结束', log_file)
+          writeLines('--------------------', log_file)
+          close(log_file)
+        } # 记录参数
+        
+        DeltaTL.list <- lambdaTL.list <- vector('list',length(DeltaA_Ret))
+        for(i in 1:length(DeltaA_Ret)){
+          DeltaA_Est <- DeltaA_Ret[[i]]
+          Otc_DeltaNearA <- Dpmdtl_0304(SigmaX=SigmaX.list[[1]], SigmaY=SigmaY.list[[1]], nsum = nx.vec[1]+ny.vec[1],   # nsum = n1+n0
+                                        lambda=NULL,nlambda=5,lambda.min.ratio=0.3, rho=rho,shrink=1.5,prec=0.005,
+                                        tuning=tuning, Cmax=CMNO, DeltaA_Est=DeltaA_Est)
+          DeltaTL.list[[i]] <- Otc_DeltaNearA$Dpmdtl[[Otc_DeltaNearA$opt[1]]]   #以max范数选一个ΔA附近的Δ,不固定选取的idx
+          lambdaTL.list[[i]] <- Otc_DeltaNearA$lambda[Otc_DeltaNearA$opt[1]]
+        }
+        bias.list <- Map(function(x, y) x - y, DeltaTL.list, DeltaA_Ret)
+        
+        ValueLoss_Norm <- sapply(DeltaTL.list, function(x) value_loss(x, SigmaX = SigmaX.list[[1]], SigmaY = SigmaY.list[[1]]))
+        
+        if(T){
+          log_file <- file(paste0('Valid_Period_logfile_', j, ".txt"), open = "a")
+          writeLines(paste0('这是',label_list[j],'计算'), log_file)
+          
+          writeLines(paste('选取DeltaA_Est阶段,lambda='), log_file)
+          writeLines(paste(as.vector(lambdaA_Ret),collapse = "   "), log_file)
+          writeLines('--------------------', log_file)
+          writeLines(paste('根据DeltaA_Est选取DeltaTL阶段,lambda='), log_file)
+          writeLines(paste(as.vector(lambdaTL.list),collapse = "   "), log_file)
+          writeLines('------------------------------------------------------------', log_file)
+          writeLines(paste('获取10个ΔTL,对TargΣ的ValueLoss_Norm='), log_file)
+          writeLines(paste(as.vector(ValueLoss_Norm),collapse = "   "), log_file)
+          close(log_file)
+        }  # 记录参数
+        
+        save_matrices_to_excel(DeltaA_Ret, paste0('Valid_','DeltaA_Ret_',label_list[j], ".xlsx"),T)
+        save_matrices_to_excel(DeltaTL.list, paste0('Valid_','DeltaTL.list_',label_list[j], ".xlsx"),T)
+        save_matrices_to_excel(bias.list, paste0('Valid_','bias.list_',label_list[j], ".xlsx"),T)
+        return(list(list(DeltaA_Ret = DeltaA_Ret, lambdaA_Ret = lambdaA_Ret,
+                         DeltaTL.list=DeltaTL.list, lambdaTL.list=lambdaTL.list)))
+      }
+      
+    }
+    stopCluster(cl)
+    setwd(original_dir)
+    
+    AllData_Dtrace <- AllwithOrac[[1]] 
+    AllDataNearA <- AllwithOrac[[2]]
+    OracDet_NearA <- AllwithOrac[[3]]
+    OracActual_NearA <- AllwithOrac[[4]]
+    OracActualDtrace <- AllwithOrac[[5]]
+    
+    AllPooled_Dtrace.gns <- Fitness.Est.lam2list(AllData_Dtrace$DeltaRet_AllPooled, Tdelta, AllData_Dtrace$lambda_AllPooled)
+    AllData_NearA.gns <- Fitness.Est.lam2list(AllDataNearA$DeltaTL.list, Tdelta, AllDataNearA$lambdaTL.list)
+    OracDet_ΔA.gns <- Fitness.Est.lam2list(OracDet_NearA$DeltaA_Ret, Tdelta, OracDet_NearA$lambdaA_Ret)
+    OracDet_NearA.gns <- Fitness.Est.lam2list(OracDet_NearA$DeltaTL.list, Tdelta, OracDet_NearA$lambdaTL.list)
+    OracActual_NearA.gns <- Fitness.Est.lam2list(OracActual_NearA$DeltaTL.list, Tdelta, OracActual_NearA$lambdaTL.list)
+    OracPooled_Dtrace.gns <- Fitness.Est.lam2list(OracActualDtrace$DeltaRet_OracPooled, Tdelta, OracActualDtrace$lambda_OracPooled)
+    OracActual_DeltaA.gns <- Fitness.Est.lam2list(OracActual_NearA$DeltaA_Ret, Tdelta, OracActual_NearA$lambdaA_Ret)
+    
+    legend_DeltaAtoTL <- c("Dtrace_TargOnly", "AllPooled_Dtrace", "AllData_NearA", "OracDet_NearA", "OracActual_NearA", 'DeltaARet_OracAct', 'OracDet_ΔA',"Orac+Targ_Dtrace")
+    DeltaAtoTL.Gns <-vector('list', length(legend_DeltaAtoTL))
+    DeltaAtoTL.Gns[[1]] <- Dtrace_TargOnly.gns
+    DeltaAtoTL.Gns[[2]] <- AllPooled_Dtrace.gns        # AllData_Σ加权代入Dtrace获得Δ.SigWgt,也即第一步のDeltaA_Est
+    DeltaAtoTL.Gns[[3]] <- AllData_NearA.gns         # AllData_Σ加权并迁移后的ΔTL_ret
+    DeltaAtoTL.Gns[[4]] <- OracDet_NearA.gns
+    DeltaAtoTL.Gns[[5]] <- OracActual_NearA.gns
+    DeltaAtoTL.Gns[[6]] <- OracActual_DeltaA.gns
+    DeltaAtoTL.Gns[[7]] <- OracDet_ΔA.gns
+    DeltaAtoTL.Gns[[8]] <- OracPooled_Dtrace.gns
+    save_matrices_to_excel(DeltaAtoTL.Gns, file_name = paste('KAh = ', A.size ,'_DeltaAtoTL.Gns.xlsx'))
+  }
+  setwd(original_dir1)   # 使后面产生的ROC/PR位于主文件夹里
+  save_matrices_to_excel(DeltaAtoTL.Gns, file_name = paste('KAh = ', A.size ,'_DeltaAtoTL.Gns.xlsx'))
+
+  
+  # 放在主文件夹里
+  # file_name <- paste0('KAh = ', A.size, '_OracDet = ', paste(A.orac.idx[-1]-1, collapse = ''), ".txt")
+  # con <- file(file_name, "w")
+  # writeLines(paste("可迁移的辅助集是：", paste(A.orac.idx[-1]-1, collapse = ", ")), con)
+  # writeLines(paste("Sparsity_Diff 的排序是：", paste(order(Sparsity_Diff), collapse = ", ")), con)
+  # writeLines(paste("Sparsity_Diff:", paste(Sparsity_Diff, collapse = "  ")), con)
+  # close(con)
+  DeltaAtoTL_PRAUC(DeltaAtoTL.Gns, legend_DeltaAtoTL, list(), KAh = A.size, paste0('KAh = ', A.size,'_A.orac.idx = ', paste(A.orac.idx[-1]-1, collapse = "")))
+}
+
+################################ Main #########################
+run_parallel_simulation <- function(K,A.size,p,n.vec,tuning) {
+  if(TRUE){
+    seed1 <- sample(1:1e6,1)
+    # seed1 <- 832282
+    set.seed(seed1)
+    library(parallel)
+    library(foreach)
+    library(doParallel)
+    library(ggplot2)
+    library(openxlsx)
+    library(dplyr)
+    library(igraph)
+    library(abind)
+    library(MASS)
+    library(Matrix)
+    library(mvtnorm)
+    library(pROC)
+    library(writexl)
+    library(matrixcalc)
+    library(tidyr)
+    library(readxl)
+    setwd('/home/chenran/Files_Generated/Files_Gen_0513')
+    source('/home/chenran/Encoding_Code/DataGen_1022.R')
+    source('/home/chenran/Encoding_Code/Orig_loss_Func/Dtrace_Functions_revised.R')
+    source('/home/chenran/Encoding_Code/Orig_loss_Func/Validation_DiffNet_TL.R')
+    source('/home/chenran/Encoding_Code/graph.generate.R')
+    source('/home/chenran/Encoding_Code/Data.Generation_0225.R')
+    source('/home/chenran/Encoding_Code/Funcs_0227.R')
+  }
+  if(T){
+    rho <- 1; correlation = T
+    nx.vec <- ny.vec <- n.vec/2
+    wgt.mtd <- 'num-diff'
+    wgt.mtd.vec = c('num', 'num-diff') # 这是Δ加权方式
+    wgt.mtd.idx <- match(wgt.mtd, wgt.mtd.vec)  # wgt.mtd是加权方式，取其索引
+    
+    nlambda_DeltaA = 10
+    CDeltaA = 4; CMNO = 7
+    # 如果稀疏化DeltaA，则norm1选择l1，不稀疏化DeltaA则选择max_norm
+    # Norms <-  c("max", "l1", "l1_row", "spectral", "Frob", "Nuclear")
+    
+    timestamp <- format(Sys.time(), "%m%d_%H%M%S")
+    output_file_name <- paste0("SF_p=", p, "_nT=", n.vec[1], "_nS=", n.vec[2],'_', CDeltaA,'_', CMNO, "_", timestamp)
+    output_dir <- file.path(getwd(), output_file_name)
+    if (!dir.exists(output_dir)) {dir.create(output_dir)}
+    setwd(output_dir)
+    cat(output_file_name,'\n')
+  }
+  
+  # 产生Targ+Oracle*K数据
+  if(T){
+    Data <- Data.Generation_0227(K=K, A.size=K, nx.vec=nx.vec, ny.vec=ny.vec, p=p)       
+    X.list <- Data$X.list; Y.list <- Data$Y.list                                                             # 这里的X和Y都是Targ+AllOracle集
+    Tdelta <- Data$delta.list[[1]]
+    True_loss <- value_loss(Tdelta, Data$RX.list[[1]], Data$RY.list[[1]]) # 将真实RX和RY代入查看loss值
+    cat('True_loss = ', True_loss,'\n')
+    
+    file_name <- paste0("True_loss=", True_loss, ".txt")
+    save_path <- file.path(getwd(), file_name)
+    writeLines(
+      text = paste("Timestamp:", Sys.time(), "\nTrue Loss:", round(True_loss,6)),
+      con = save_path
+    )
+    # 产生Target和Auxi一共1+K个Δ矩阵，加权后作为DeltaA参与step2中的lasso
+    Otc_Dtrace_Multi <- process_Dpmdtl_parallel(X.list, Y.list, nx.vec, ny.vec)
+    delta_TargDTr_Ret <- Otc_Dtrace_Multi$Delta_Dtrace_ret   # 获取Targ数据集的Ret和Lambda
+    lambda_TargDTr <- Otc_Dtrace_Multi$lambda_Dtrace
+    
+    Delta_Dtrace.list <- Otc_Dtrace_Multi$Delta.list   # 如果矩阵中存在零矩阵怎么做？undone 注意索引
+    save_matrices_to_excel(Delta_Dtrace.list,'Parallel_Delta_Dtrace.list.xlsx',T)
+    
+    SigmaX.list <- Otc_Dtrace_Multi$SigmaX.list  # 其实是相关矩阵
+    SigmaY.list <- Otc_Dtrace_Multi$SigmaY.list
+    save_matrices_to_excel(SigmaX.list, 'From Dpmdtl_SigmaX.list.xlsx')
+    save_matrices_to_excel(SigmaY.list, 'From Dpmdtl_SigmaY.list.xlsx')
+  }
+  Dtrace_TargOnly.gns <- Fitness.Est.lam2list(delta_TargDTr_Ret, Tdelta, lambda_TargDTr)
+  
+  ##### 串行 KAh_varies_parallel
+  # 可用串行来检查问题
+  if(F){
+    for(KAh in 1:K){            
+      cat('K = ',KAh,'\n')   # X和Y都是Targ+K*Oracle
+      seed2 <- sample(1:1e6,1)
+      # seed2 <- 931262
+      KAh_varies_parallel(X_Targ_AllOrac = X.list, Y_Targ_AllOrac= Y.list, Tdelta, K, KAh, Dtrace_TargOnly.gns, p, nx.vec, ny.vec, 
+                          tuning, correlation, CDeltaA, CMNO, rho, wgt.mtd.idx, nlambda_DeltaA, seed1=seed1,seed2= seed2)
+    }
+  }
+  
+  #####并行 KAh_varies_parallel
+  if(T){
+    cl <- makeCluster(K)
+    registerDoParallel(cl)
+    clusterEvalQ(cl, {
+      library(parallel)
+      library(foreach)
+      library(doParallel)
+      library(ggplot2)
+      library(openxlsx)
+      library(dplyr)
+      library(igraph)
+      library(abind)
+      library(MASS)
+      library(Matrix)
+      library(mvtnorm)
+      library(pROC)
+      library(writexl)
+      library(matrixcalc)
+      library(tidyr)
+      library(readxl)
+      source('/home/chenran/Encoding_Code/graph.generate.R')
+      source('/home/chenran/Encoding_Code/Funcs_0227.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Validation_DiffNet_TL.R')
+      source('/home/chenran/Encoding_Code/Orig_loss_Func/Dtrace_Functions_revised.R')
+      source('/home/chenran/Encoding_Code/Data.Generation_0225.R')
+      
+    })
+    registerDoParallel(cl)  
+    DeltaTL_DiffKAh <- foreach(KAh = 1:K, .export = 'KAh_varies_parallel')%dopar%{
+      seed2 <- sample(1:1e6,1)
+      # seed2 <- 931262
+      KAh_varies_parallel(X_Targ_AllOrac = X.list, Y_Targ_AllOrac= Y.list, Tdelta, K, KAh, Dtrace_TargOnly.gns, p, nx.vec, ny.vec,
+                          tuning, correlation, CDeltaA, CMNO, rho, wgt.mtd.idx, nlambda_DeltaA, seed1=seed1, seed2=seed2)}
+    stopCluster(cl)
+  }
+}
+
+
+
+StartTime <- Sys.time()
+print(StartTime)
+
+
+options(error = NULL)
+K <- 5; A.size <- 2; tuning = 'aic'; p <-300
+n.vec <- c(100, rep(200, K));
+
+run_parallel_simulation(K, A.size, p, n.vec, tuning)
+
+
+
+
+
+############################ Circle_Runs #########################
+n.vecs <- list(c(200, rep(400, K)))
+p_values <- c(100,200,250,300)
+for (n.vec in n.vecs){
+  for (p in p_values) {
+    run_parallel_simulation(K, A.size, p, n.vec, tuning)
+  }
+}
+
+
+EndTime <- Sys.time()
+Progress_Time <- EndTime - StartTime
+print(Progress_Time)
+
+
+rm(list = ls())
+gc()
+
